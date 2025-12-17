@@ -30,7 +30,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from multiprocessing import Manager
 from typing import (TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional,
-                    Union, cast)
+                    Union, cast, Callable)
 
 import numpy as np
 import numpy.typing as npt
@@ -134,6 +134,8 @@ from vllm_ascend.utils import (ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ,
                                is_enable_nz, is_moe_model, lmhead_tp_enable)
 from vllm_ascend.worker.npu_input_batch import CachedRequestState, InputBatch
 
+from vllm.multimodal.tasks.hunyuan_image3_orchestrator import register_hunyuan_image3_modelrunner_task_callable
+
 if TYPE_CHECKING:
     import xgrammar as xgr  # type: ignore[import-untyped]
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -188,6 +190,11 @@ def graph_capture(device: torch.device):
     with torch.npu.stream(stream), maybe_ca_context:
         yield graph_capture_context
 
+def _assert_callable(obj: Any, name: str) -> Callable[..., Any]:
+    """Ensure the object is callable; otherwise raise TypeError immediately."""
+    if not callable(obj):
+        raise TypeError(f"{name} is not callable: {obj!r}")
+    return obj
 
 # Wrapper for ModelRunnerOutput to support overlapped execution.
 class AsyncNPUModelRunnerOutput(AsyncModelRunnerOutput):
@@ -532,6 +539,33 @@ class NPUModelRunner(LoRAModelRunnerMixin):
                                                      dtype=torch.int64)
         self.num_draft_tokens = self._make_buffer(self.max_num_reqs,
                                                   dtype=torch.int32)
+
+
+        self._CUSTOM_TASK_REGISTRY: Dict[str, Dict[str, Callable[..., Any]]] = {}
+
+        if envs_ascend.VLLM_ENABLE_HUNYUAN_IMAGE3_TASK:
+            register_hunyuan_image3_modelrunner_task_callable(self)
+
+    def register_task_callables(
+        self,
+        task_type: str,
+        preprocess_fn: Callable[..., Any],
+        postprocess_fn: Callable[..., Any],
+        custom_forward_method: str,
+    ) -> None:
+        self._CUSTOM_TASK_REGISTRY[task_type] = {
+            "preprocess_fn": preprocess_fn,
+            "postprocess_fn": postprocess_fn,
+            "custom_forward_method": custom_forward_method,
+        }
+
+    def _get_task_callables(self, task_type: str) -> Dict[str, Any]:
+        try:
+            return self._CUSTOM_TASK_REGISTRY[task_type]
+        except KeyError as exc:
+            raise KeyError(
+                f"task_type={task_type} not registered!"
+            ) from exc
 
     def _may_pad_kv_consumer_num_seq(self):
         # For Full Graph + MTP in a PD (Prefill/Decode) disaggregation scenario,
@@ -1891,6 +1925,33 @@ class NPUModelRunner(LoRAModelRunnerMixin):
             logger.debug(f"num_tokens: {num_tokens}, "
                          f"moe_comm_type: {moe_comm_type}")
         return moe_comm_type
+
+    @torch.inference_mode()
+    def custom_execute_model(self, *args: Any, **kwargs: Any) -> Any:
+        """
+        Execute a single custom forward pass.
+
+        Any missing or non-callable element will raise an exception immediately.
+        """
+
+        task_type: str = kwargs.pop("task_type", "None")
+        callables: Dict[str, Any] = self._get_task_callables(task_type)
+
+        preprocess_fn  = _assert_callable(callables["preprocess_fn"],  "preprocess_fn")
+        forward_method = callables["custom_forward_method"]            # attribute name only
+        postprocess_fn = _assert_callable(callables["postprocess_fn"], "postprocess_fn")
+
+        attn_meta, exec_args, exec_kwargs = preprocess_fn(*args, **kwargs)
+
+
+        with set_ascend_forward_context(attn_meta, self.vllm_config, moe_comm_type=MoECommType.ALLGATHER):
+            forward_callable = _assert_callable(
+                getattr(self.model, forward_method),
+                f"model.{forward_method}"
+            )
+            result = forward_callable(*exec_args, **exec_kwargs)
+
+        return postprocess_fn(result)
 
     @torch.inference_mode()
     def execute_model(

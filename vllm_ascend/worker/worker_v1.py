@@ -64,7 +64,7 @@ torch_non_c_binding_in_graph_functions_npu[
     "torch.npu.stream"] = TorchInGraphFunctionVariable  # noqa: E402
 torch._dynamo.trace_rules.torch_name_rule_map.append(
     torch_non_c_binding_in_graph_functions_npu)  # noqa: E402
-
+# torch_npu.npu.set_device('npu')
 
 class NPUWorker(WorkerBase):
 
@@ -293,6 +293,10 @@ class NPUWorker(WorkerBase):
         output.kv_connector_output = kv_connector_output
         return output
 
+    @torch.inference_mode()
+    def custom_execute_model(self, *args, **kwargs):
+        return self.model_runner.custom_execute_model(*args, **kwargs)
+
     def load_model(self) -> None:
         if self.vllm_config.model_config.enable_sleep_mode:
             allocator = CaMemAllocator.get_instance()
@@ -355,8 +359,10 @@ class NPUWorker(WorkerBase):
         if self.profiler is None:
             raise RuntimeError("Profiler is not enabled.")
         if is_start:
+            # print("debug: start npu profile")
             self.profiler.start()
         else:
+            # torch.npu.synchronize()
             self.profiler.stop()
 
     def add_lora(self, lora_request: LoRARequest) -> bool:
@@ -401,7 +407,7 @@ class NPUWorker(WorkerBase):
 
             experimental_config = torch_npu.profiler._ExperimentalConfig(
                 export_type=torch_npu.profiler.ExportType.Text,
-                profiler_level=torch_npu.profiler.ProfilerLevel.Level1,
+                profiler_level=torch_npu.profiler.ProfilerLevel.Level0,
                 msprof_tx=False,
                 aic_metrics=torch_npu.profiler.AiCMetrics.AiCoreNone,
                 l2_cache=False,

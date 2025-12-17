@@ -172,6 +172,9 @@ env_variables: Dict[str, Callable[[], Any]] = {
     # Whether to enable transpose weight and cast format to FRACTAL_NZ.
     "VLLM_ASCEND_ENABLE_NZ":
     lambda: int(os.getenv("VLLM_ASCEND_ENABLE_NZ", 1)),
+    "VLLM_ENABLE_HUNYUAN_IMAGE3_TASK": lambda: bool(
+        int(os.getenv("VLLM_ENABLE_HUNYUAN_IMAGE3_TASK", "0"))
+    ),
 }
 
 # end-env-vars-definition
